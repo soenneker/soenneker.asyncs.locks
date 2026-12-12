@@ -27,6 +27,19 @@ public sealed class AsyncLockTests
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     [Test]
+    public void DisposingSameVariableTwiceDoesNotReleaseNextOwner()
+    {
+        using var gate = new AsyncLock();
+        Releaser first = gate.LockSync();
+        first.Dispose();
+        using Releaser next = gate.LockSync();
+        first.Dispose();
+        gate.TryLock(out Releaser failed).Should().BeFalse();
+        failed.Dispose();
+        gate.TryLock(out _).Should().BeFalse();
+    }
+
+    [Test]
     public async ValueTask LockAsync_Uncontended_AcquiresImmediately(CancellationToken cancellationToken)
     {
         await using var asyncLock = new AsyncLock();

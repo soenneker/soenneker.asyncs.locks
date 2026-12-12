@@ -14,6 +14,12 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     private const int _consumedBit = 1;
     private const int _dequeuedBit = 2;
 
+    // Keep common bursts reusable without permanently rooting peak queue depth per thread.
+    private const int _maxPooledWaiters = 64;
+
+    [ThreadStatic]
+    private static int _pooledCount;
+
     [ThreadStatic]
     private static Waiter? _localPool;
 
@@ -52,6 +58,7 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
 
         if (waiter is not null)
         {
+            _pooledCount--;
             _localPool = waiter._next;
             waiter._next = null;
             return waiter;
@@ -304,6 +311,10 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     private static void Recycle(Waiter waiter)
     {
         waiter._reclamationState = default;
+        if (_pooledCount >= _maxPooledWaiters)
+            return;
+
+        _pooledCount++;
         waiter._next = _localPool;
         _localPool = waiter;
     }
