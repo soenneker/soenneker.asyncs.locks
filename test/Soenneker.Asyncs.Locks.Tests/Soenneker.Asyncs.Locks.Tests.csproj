@@ -13,7 +13,7 @@
         <PackageReference Include="Nito.AsyncEx" Version="5.1.2" />
         <PackageReference Include="Soenneker.Tests.Attributes.Local" Version="11.0.213" />
         <PackageReference Include="Soenneker.Tests.Benchmark" Version="11.0.286" />
-        <PackageReference Include="TUnit" Version="1.91.0" />
+        <PackageReference Include="TUnit" Version="1.92.0" />
     </ItemGroup>
 
     <ItemGroup>
