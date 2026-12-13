@@ -28,7 +28,7 @@ public sealed class AsyncLock : IAsyncLock
         int admission = Announce();
 
         if (admission < 0)
-            return ValueTask.FromException<Releaser>(new ObjectDisposedException(nameof(AsyncLock)));
+            return DisposedResult();
 
         if (admission == 0)
             return new ValueTask<Releaser>(new Releaser(this));
@@ -45,7 +45,7 @@ public sealed class AsyncLock : IAsyncLock
         if (cancellationToken.IsCancellationRequested)
         {
             if (IsDisposed(Volatile.Read(ref _state)))
-                return ValueTask.FromException<Releaser>(new ObjectDisposedException(nameof(AsyncLock)));
+                return DisposedResult();
 
             return ValueTask.FromCanceled<Releaser>(cancellationToken);
         }
@@ -53,13 +53,17 @@ public sealed class AsyncLock : IAsyncLock
         int admission = Announce();
 
         if (admission < 0)
-            return ValueTask.FromException<Releaser>(new ObjectDisposedException(nameof(AsyncLock)));
+            return DisposedResult();
 
         if (admission == 0)
             return new ValueTask<Releaser>(new Releaser(this));
 
         return LockSlow(cancellationToken, admission == 1);
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ValueTask<Releaser> DisposedResult()
+        => ValueTask.FromException<Releaser>(new ObjectDisposedException(nameof(AsyncLock)));
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private ValueTask<Releaser> LockSlow(bool useFrontSlot)
@@ -320,6 +324,18 @@ public sealed class AsyncLock : IAsyncLock
                 continue;
             }
 
+            // With no queue to drain the holder can exit immediately. Publish
+            // disposal in one step, without claiming and releasing the consumer.
+            if (state <= 1)
+            {
+                long current = Interlocked.CompareExchange(ref _state, state | _disposedBit, state);
+                if (current == state)
+                    return;
+
+                state = current;
+                continue;
+            }
+
             long updated = state | _disposedBit | _consumerBit;
             long observed = Interlocked.CompareExchange(ref _state, updated, state);
 
@@ -329,24 +345,16 @@ public sealed class AsyncLock : IAsyncLock
             state = observed;
         }
 
-        int count = GetCount(state);
-        int queued = count > 0 ? count - 1 : 0;
-        if (queued > 0)
+        int queued = GetCount(state) - 1;
+        var exception = new ObjectDisposedException(nameof(AsyncLock));
+        for (var i = 0; i < queued; i++)
         {
-            var exception = new ObjectDisposedException(nameof(AsyncLock));
-            for (var i = 0; i < queued; i++)
-            {
-                Waiter waiter = DequeueWaiter();
-                waiter.TrySetException(exception);
-                waiter.MarkDequeued();
-            }
+            Waiter waiter = DequeueWaiter();
+            waiter.TrySetException(exception);
+            waiter.MarkDequeued();
         }
 
-        int holderCount = count > 0 ? 1 : 0;
-        Volatile.Write(ref _state, _disposedBit | (uint)holderCount);
-
-        if (holderCount == 0)
-            Volatile.Read(ref _disposeWaiter)?.TrySetResult();
+        Volatile.Write(ref _state, _disposedBit | 1);
     }
 
     public ValueTask DisposeAsync()
