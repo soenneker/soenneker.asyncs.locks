@@ -11,9 +11,8 @@ public sealed class AsyncLock : IAsyncLock
     private const long _countMask = uint.MaxValue;
     private const long _disposedBit = 1L << 32;
     private const long _consumerBit = 1L << 33;
-    private const long _overflowBit = 1L << 34;
 
-    // Low 32 bits: holder plus announced waiters. High bits: disposal, queue-consumer ownership, and overflow mode.
+    // Low 32 bits: holder plus announced waiters. High bits: disposal and queue-consumer ownership.
     private long _state;
     private Waiter? _frontWaiter;
     private WaiterQueue? _waiterQueue;
@@ -91,7 +90,7 @@ public sealed class AsyncLock : IAsyncLock
                 return -1;
 
             int count = GetCount(state);
-            long observed = Interlocked.CompareExchange(ref _state, WithCount(state, count + 1), state);
+            long observed = Interlocked.CompareExchange(ref _state, state + 1, state);
 
             if (observed == state)
             {
@@ -100,8 +99,7 @@ public sealed class AsyncLock : IAsyncLock
 
                 // A count of one without an active consumer proves that only the current
                 // holder precedes us, so this caller uniquely owns the direct slot.
-                return count == 1 && !HasConsumer(state) && (state & _overflowBit) == 0 &&
-                       Volatile.Read(ref _frontWaiter) is null ? 1 : 2;
+                return state == 1 && Volatile.Read(ref _frontWaiter) is null ? 1 : 2;
             }
 
             state = observed;
@@ -117,25 +115,14 @@ public sealed class AsyncLock : IAsyncLock
             return;
         }
 
-        if ((Volatile.Read(ref _state) & _overflowBit) == 0)
-            Interlocked.Or(ref _state, _overflowBit);
-
         (Volatile.Read(ref _waiterQueue) ?? CreateWaiterQueue()).Queue.Enqueue(waiter);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryLock(out Releaser releaser)
     {
-        long observed = Interlocked.CompareExchange(ref _state, 1, 0);
-
-        if (observed == 0)
-        {
-            releaser = new Releaser(this);
-            return true;
-        }
-
-        if (observed == _overflowBit &&
-            Interlocked.CompareExchange(ref _state, _overflowBit | 1, _overflowBit) == _overflowBit)
+        // Failed probes on a held lock need only a shared read of the cache line.
+        if (Volatile.Read(ref _state) == 0 && Interlocked.CompareExchange(ref _state, 1, 0) == 0)
         {
             releaser = new Releaser(this);
             return true;
@@ -178,23 +165,23 @@ public sealed class AsyncLock : IAsyncLock
     {
         long state = Volatile.Read(ref _state);
 
-        if ((state & ~_overflowBit) == 1)
+        if (state == 1)
         {
-            long observed = Interlocked.CompareExchange(ref _state, state - 1, state);
+            long observed = Interlocked.CompareExchange(ref _state, 0, 1);
             if (observed == state)
                 return;
 
             state = observed;
         }
 
-        // With exactly one non-cancellable waiter, the release CAS itself can
+        // For a non-cancellable front waiter, the release CAS itself can
         // linearize ownership transfer. The published front pointer prevents a
         // following waiter from reusing the slot until we detach this one.
-        if (state == 2)
+        if (state >= 2 && state <= _countMask)
         {
             Waiter? waiter = Volatile.Read(ref _frontWaiter);
 
-            if (waiter is not null && waiter.CanGrantDirectly && Interlocked.CompareExchange(ref _state, 1, 2) == 2)
+            if (waiter is not null && waiter.CanGrantDirectly && Interlocked.CompareExchange(ref _state, state - 1, state) == state)
             {
                 Volatile.Write(ref _frontWaiter, null);
                 waiter.CompleteGrant(new Releaser(this));
@@ -226,7 +213,7 @@ public sealed class AsyncLock : IAsyncLock
 
             int remaining = count - 1;
             bool consume = remaining != 0 && !IsDisposed(state);
-            long updated = WithCount(state, remaining);
+            long updated = state - 1;
 
             if (consume)
                 updated |= _consumerBit;
@@ -267,7 +254,7 @@ public sealed class AsyncLock : IAsyncLock
             while (true)
             {
                 int remaining = GetCount(state) - 1;
-                long updated = WithCount(state, remaining);
+                long updated = state - 1;
 
                 if (remaining == 0)
                     updated &= ~_consumerBit;
@@ -404,8 +391,13 @@ public sealed class AsyncLock : IAsyncLock
     private bool TryDequeueOverflow(out Waiter? waiter)
     {
         WaiterQueue? queue = Volatile.Read(ref _waiterQueue);
-        if (queue is not null)
-            return queue.Queue.TryDequeueSpinUntilLinked(out waiter);
+        if (queue is not null && queue.Queue.TryDequeueSpinUntilLinked(out WaiterNode node))
+        {
+            // A delayed await must not retain the rest of the queue.
+            node.Next = null;
+            waiter = (Waiter)node;
+            return true;
+        }
 
         waiter = null;
         return false;
@@ -419,7 +411,4 @@ public sealed class AsyncLock : IAsyncLock
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool HasConsumer(long state) => (state & _consumerBit) != 0;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static long WithCount(long state, int count) => (state & ~_countMask) | (uint)count;
 }

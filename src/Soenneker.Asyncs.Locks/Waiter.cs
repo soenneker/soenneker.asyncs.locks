@@ -1,5 +1,4 @@
 using Soenneker.Atomics.ValueInts;
-using Soenneker.Queues.Intrusive.Abstractions;
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -8,9 +7,9 @@ using System.Threading.Tasks.Sources;
 
 namespace Soenneker.Asyncs.Locks;
 
-internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter>
+internal sealed class Waiter : WaiterNode, IValueTaskSource<Releaser>
 {
-    private const int _completedBit = 1 << 16;
+    private const int _completedBit = 4;
     private const int _consumedBit = 1;
     private const int _dequeuedBit = 2;
 
@@ -24,16 +23,16 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     private static Waiter? _localPool;
 
     private ValueAtomicInt _state;
-    private ValueAtomicInt _reclamationState;
     private ManualResetValueTaskSourceCore<Releaser> _core = new() {RunContinuationsAsynchronously = true};
-    private CancellationToken _cancellationToken;
     private CancellationTokenRegistration _registration;
-    private bool _cancellable;
-    private bool _requiresArbitration;
-    // -1: async; 0: synchronous spinner; 1: monitor waiter; 2: sync completion published.
+
+    // Async modes are immutable for the rental. Synchronous waiters always need
+    // arbitration because Thread.Interrupt can compete even without a token.
+    private const int _async = -1;
+    private const int _cancelableAsync = -2;
+
+    // Nonnegative states: 0 spinning, 1 waiting on monitor, 2 completion published.
     private int _syncState;
-    private short _queuedVersion;
-    private Waiter? _next;
 
     private Waiter()
     {
@@ -42,13 +41,7 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     internal bool CanGrantDirectly
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => !_requiresArbitration;
-    }
-
-    public ref Waiter? Next
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => ref _next;
+        get => _syncState == _async;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -59,8 +52,8 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
         if (waiter is not null)
         {
             _pooledCount--;
-            _localPool = waiter._next;
-            waiter._next = null;
+            _localPool = (Waiter?)waiter.Next;
+            waiter.Next = null;
             return waiter;
         }
 
@@ -70,37 +63,21 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ValueTask<Releaser> NewValueTask()
     {
-        Prepare();
-        return new ValueTask<Releaser>(this, _queuedVersion);
+        _syncState = _async;
+        return new ValueTask<Releaser>(this, _core.Version);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ValueTask<Releaser> NewValueTask(CancellationToken cancellationToken)
     {
-        Prepare();
-
-        if (cancellationToken.CanBeCanceled)
-            RegisterCancellation(cancellationToken);
-
-        return new ValueTask<Releaser>(this, _queuedVersion);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Prepare()
-    {
-        _cancellable = false;
-        _requiresArbitration = false;
-        _syncState = -1;
-        _queuedVersion = _core.Version;
-        _state.VolatileWrite((ushort)_queuedVersion);
+        _syncState = _cancelableAsync;
+        RegisterCancellation(cancellationToken);
+        return new ValueTask<Releaser>(this, _core.Version);
     }
 
     internal void PrepareSync(CancellationToken cancellationToken)
     {
-        Prepare();
         _syncState = 0;
-        // Thread interruption can compete with a grant even without a cancellation token.
-        _requiresArbitration = true;
         if (cancellationToken.CanBeCanceled)
             RegisterCancellation(cancellationToken);
     }
@@ -108,7 +85,7 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     internal Releaser GetResultSync()
     {
         ThreadInterruptedException? interrupted = null;
-        short version = _queuedVersion;
+        short version = _core.Version;
         var spinner = new SpinWait();
         while (Volatile.Read(ref _syncState) != 2 && !spinner.NextSpinWillYield)
             spinner.SpinOnce();
@@ -153,34 +130,22 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
 
     private void RegisterCancellation(CancellationToken cancellationToken)
     {
-        _cancellable = true;
-        _requiresArbitration = true;
-
-        if (cancellationToken.IsCancellationRequested)
+        // UnsafeRegister also invokes the callback for an already-canceled token.
+        _registration = cancellationToken.UnsafeRegister(static (state, token) =>
         {
-            if (TryComplete())
-                CompleteException(new OperationCanceledException(cancellationToken));
-
-            return;
-        }
-
-        _cancellationToken = cancellationToken;
-        _registration = cancellationToken.UnsafeRegister(static state => ((Waiter)state!).Cancel(), this);
+            var waiter = (Waiter)state!;
+            if (waiter.TryComplete())
+                waiter.CompleteException(new OperationCanceledException(token));
+        }, this);
     }
 
+    // Registration disposal joins the callback before reuse. After a failure both
+    // parties must finish before this word can be reset for the next rental.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool TryComplete()
-        => _state.CompareExchange((ushort)_queuedVersion | _completedBit, (ushort)_queuedVersion) == (ushort)_queuedVersion;
+    private bool TryComplete() => _state.TryCompareExchange(_completedBit, 0);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Cancel()
-    {
-        if (TryComplete())
-            CompleteException(new OperationCanceledException(_cancellationToken));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryReserveGrant() => TryComplete();
+    internal bool TryReserveGrant() => CanGrantDirectly || TryComplete();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void CompleteGrant(Releaser releaser)
@@ -279,13 +244,11 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ResetCancellation()
     {
-        if (!_cancellable)
+        if (CanGrantDirectly)
             return;
 
         _registration.Dispose();
         _registration = default;
-        _cancellationToken = default;
-        _cancellable = false;
     }
 
     public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
@@ -296,26 +259,26 @@ internal sealed class Waiter : IValueTaskSource<Releaser>, IIntrusiveNode<Waiter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void MarkConsumed()
     {
-        if ((_reclamationState.Or(_consumedBit) & _dequeuedBit) != 0)
+        if ((_state.Or(_consumedBit) & _dequeuedBit) != 0)
             Recycle(this);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void MarkDequeued()
     {
-        if ((_reclamationState.Or(_dequeuedBit) & _consumedBit) != 0)
+        if ((_state.Or(_dequeuedBit) & _consumedBit) != 0)
             Recycle(this);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Recycle(Waiter waiter)
     {
-        waiter._reclamationState = default;
+        waiter._state = default;
         if (_pooledCount >= _maxPooledWaiters)
             return;
 
         _pooledCount++;
-        waiter._next = _localPool;
+        waiter.Next = _localPool;
         _localPool = waiter;
     }
 }

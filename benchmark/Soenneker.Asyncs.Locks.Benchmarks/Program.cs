@@ -12,7 +12,7 @@ if (args.Length == 1 && args[0] == "--smoke")
     [
         typeof(LockBenchmark), typeof(LockSyncBenchmark),
         typeof(LockOverWorkBenchmark), typeof(LockSyncOverWorkBenchmark),
-        typeof(SingleWaiterHandoffBenchmark), typeof(ThroughputContentionBenchmark),
+        typeof(SingleWaiterHandoffBenchmark), typeof(OverflowBenchmark), typeof(ThroughputContentionBenchmark),
         typeof(HoldTimeContentionBenchmark)
     ];
 
