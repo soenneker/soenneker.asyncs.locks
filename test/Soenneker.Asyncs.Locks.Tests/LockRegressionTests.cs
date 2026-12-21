@@ -75,4 +75,40 @@ public sealed class LockRegressionTests
         await Assert.That(violations).IsEqualTo(0);
         await Assert.That(completed).IsEqualTo(workers * 10000);
     }
+
+    [Test]
+    public async ValueTask Large_bursts_reuse_waiters_after_cancellation()
+    {
+        using var gate = new AsyncLock();
+        var pending = new ValueTask<Releaser>[129];
+        for (int round = 0; round < 4; round++)
+        {
+            using var source = new CancellationTokenSource();
+            Releaser owner = gate.LockSync();
+            for (int i = 0; i < pending.Length; i++)
+                pending[i] = gate.Lock((i + round) % 2 == 0 ? source.Token : default);
+
+            source.Cancel();
+            owner.Dispose();
+            for (int i = 0; i < pending.Length; i++)
+            {
+                if ((i + round) % 2 != 0)
+                {
+                    if (!pending[i].IsCompletedSuccessfully)
+                        throw new InvalidOperationException("The next active waiter was skipped.");
+                    (await pending[i]).Dispose();
+                    continue;
+                }
+
+                try
+                {
+                    (await pending[i]).Dispose();
+                    throw new InvalidOperationException("A canceled waiter received a grant.");
+                }
+                catch (OperationCanceledException ex) when (ex.CancellationToken == source.Token)
+                {
+                }
+            }
+        }
+    }
 }

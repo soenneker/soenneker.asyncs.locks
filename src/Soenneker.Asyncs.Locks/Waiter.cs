@@ -14,13 +14,10 @@ internal sealed class Waiter : WaiterNode, IValueTaskSource<Releaser>
     private const int _dequeuedBit = 2;
 
     // Keep common bursts reusable without permanently rooting peak queue depth per thread.
-    private const int _maxPooledWaiters = 64;
+    private const int _maxPooledWaiters = 128;
 
     [ThreadStatic]
-    private static int _pooledCount;
-
-    [ThreadStatic]
-    private static Waiter? _localPool;
+    private static (Waiter? Head, int Count) _pool;
 
     private ValueAtomicInt _state;
     private ManualResetValueTaskSourceCore<Releaser> _core = new() {RunContinuationsAsynchronously = true};
@@ -47,12 +44,12 @@ internal sealed class Waiter : WaiterNode, IValueTaskSource<Releaser>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Waiter Rent()
     {
-        Waiter? waiter = _localPool;
+        Waiter? waiter = _pool.Head;
 
         if (waiter is not null)
         {
-            _pooledCount--;
-            _localPool = (Waiter?)waiter.Next;
+            _pool.Count--;
+            _pool.Head = (Waiter?)waiter.Next;
             waiter.Next = null;
             return waiter;
         }
@@ -274,11 +271,11 @@ internal sealed class Waiter : WaiterNode, IValueTaskSource<Releaser>
     private static void Recycle(Waiter waiter)
     {
         waiter._state = default;
-        if (_pooledCount >= _maxPooledWaiters)
+        if (_pool.Count >= _maxPooledWaiters)
             return;
 
-        _pooledCount++;
-        waiter.Next = _localPool;
-        _localPool = waiter;
+        _pool.Count++;
+        waiter.Next = _pool.Head;
+        _pool.Head = waiter;
     }
 }
