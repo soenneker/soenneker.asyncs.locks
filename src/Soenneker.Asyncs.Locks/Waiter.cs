@@ -218,24 +218,25 @@ internal sealed class Waiter : WaiterNode, IValueTaskSource<Releaser>
 
     public Releaser GetResult(short token)
     {
-        Releaser result;
+        // Failed waiters can still be queued. Only a grant allows immediate reuse.
+        bool granted = false;
 
         try
         {
-            result = _core.GetResult(token);
+            Releaser result = _core.GetResult(token);
+            granted = true;
+            return result;
         }
-        catch
+        finally
         {
             ResetCancellation();
             _core.Reset();
-            MarkConsumed();
-            throw;
-        }
 
-        ResetCancellation();
-        _core.Reset();
-        Recycle(this);
-        return result;
+            if (granted)
+                Recycle(this);
+            else
+                MarkConsumed();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
